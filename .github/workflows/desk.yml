@@ -1,10 +1,12 @@
 name: KAIROS desk-run
 
 on:
+  # GitHub start geplande runs vaak 40-140 minuten te laat. Daarom starten we ruim op voorhand
+  # (04:07/05:37, 10:07/11:37, 19:07/20:37) en wacht engine/wait_slot.py tot 07:15, 13:15 of 22:15.
   schedule:
-    - cron: "15 7,13,22 * * 1-5"
+    - cron: "7 4,10,19 * * 1-5"
       timezone: "Europe/Brussels"
-    - cron: "50 7,13,22 * * 1-5"
+    - cron: "37 5,11,20 * * 1-5"
       timezone: "Europe/Brussels"
   workflow_dispatch:
 
@@ -15,14 +17,21 @@ concurrency:
 jobs:
   desk:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 270
     permissions:
       contents: write
     outputs:
       changed: ${{ steps.save.outputs.changed }}
     steps:
       - uses: actions/checkout@v5
+      - name: Wachten tot 07:15, 13:15 of 22:15
+        id: wait
+        run: python3 engine/wait_slot.py
+      - name: Laatste stand ophalen
+        if: steps.wait.outputs.run == 'true'
+        run: git pull --rebase -q
       - name: Desk-run
+        if: steps.wait.outputs.run == 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -31,10 +40,11 @@ jobs:
           KAIROS_GEMINI_MODEL: ${{ vars.KAIROS_GEMINI_MODEL }}
           KAIROS_GROQ_MODEL: ${{ vars.KAIROS_GROQ_MODEL }}
           KAIROS_SEARCHES: ${{ vars.KAIROS_SEARCHES }}
-          KAIROS_CATCHUP: ${{ github.event.schedule == '50 7,13,22 * * 1-5' && '1' || '0' }}
+          KAIROS_SLOT: ${{ steps.wait.outputs.slot }}
         run: python3 engine/kairos.py
       - name: Desk opslaan
         id: save
+        if: steps.wait.outputs.run == 'true'
         run: |
           git config user.name "kairos-desk-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

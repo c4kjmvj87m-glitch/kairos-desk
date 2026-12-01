@@ -236,7 +236,7 @@ def daily_closes(y, before_day, tzname=None):
 # ---------------------------------------------------------------- markten
 def gold_series():
     c = gold_contract()
-    Y = yfetch_many({"h1": (c, "3mo", "1h"), "m15": (c, "10d", "15m"), "m5": (c, "5d", "5m"),
+    Y = yfetch_many({"h1": (c, "3mo", "1h"), "m15": (c, "10d", "15m"), "m5": (c, "5d", "1m"),
                      "gld": ("GLD", "1y", "1d", False), "gcf": ("GC=F", "5d", "5m")})
     if not Y["h1"] or not Y["h1"]["bars"]:
         raise RuntimeError(f"geen uurkaarsen voor {c}")
@@ -244,8 +244,8 @@ def gold_series():
     spot = safe(lambda: L.spot_quote("XAU"), "spot goud")
     if spot:
         px, at, src = spot
-        f = last_at_or_before((Y["m5"] or {}).get("bars") or [], at.timestamp() + 60)
-        if f and abs(at.timestamp() - f["t"]) <= 20 * 60:
+        f = last_at_or_before((Y["m5"] or {}).get("bars") or [], at.timestamp())
+        if f and abs(at.timestamp() - f["t"]) <= 10 * 60:
             basis, how = f["c"] - px, "op hetzelfde moment"
         else:
             basis, how = fut_last - px, "laatste koersen"
@@ -378,6 +378,84 @@ def treasury_curve():
     if len(rows) < 2:
         raise RuntimeError("te weinig rentedata")
     return rows
+
+
+# ---------------------------------------------------------------- nieuws met reservebronnen
+NEWS_KEYS = re.compile(r"\b(gold|bullion|fed|fomc|powell|rate|rates|yield|treasur|stock|stocks|market|nasdaq|s&p|dow|wall street|"
+                       r"dollar|inflation|cpi|pce|jobs|payroll|gdp|oil|tariff|trump|recession|earnings|nvidia|ai)\b", re.I)
+BACKUP_FEEDS = [("https://www.bing.com/news/search?q={}&format=rss", "Bing News", ["gold price", "stock market today", "Federal Reserve interest rates"]),
+                ("https://www.cnbc.com/id/100003114/device/rss/rss.html", "CNBC", None),
+                ("https://www.cnbc.com/id/20910258/device/rss/rss.html", "CNBC", None),
+                ("https://feeds.content.dowjones.io/public/rss/mw_topstories", "MarketWatch", None)]
+
+
+def news3():
+    items = L.news()
+    if len(items) >= 15:
+        return items
+    extra = []
+    for url, src, queries in BACKUP_FEEDS:
+        for q in (queries or [None]):
+            u = url.format(urllib.parse.quote(q)) if q else url
+            try:
+                got = L.rss_items(L.fetch(u, tries=1), src)
+            except Exception as e:
+                log(f"[!] reservenieuws {src}: {str(e)[:100]}")
+                continue
+            for it in got:
+                if it["src"] in ("", src) and " - " in it["h"] and src == "Bing News":
+                    it["h"], it["src"] = it["h"].rsplit(" - ", 1)[0], it["h"].rsplit(" - ", 1)[1][:40]
+                if NEWS_KEYS.search(it["h"]):
+                    extra.append(it)
+    cutoff = NOW - timedelta(hours=40)
+    seen = {re.sub(r"[^a-z0-9 ]", "", x["h"].lower())[:70] for x in items}
+    for it in sorted(extra, key=lambda x: x["t"] or NOW - timedelta(days=9), reverse=True):
+        k = re.sub(r"[^a-z0-9 ]", "", it["h"].lower())[:70]
+        if (it["t"] and it["t"] < cutoff) or k in seen:
+            continue
+        seen.add(k)
+        items.append(it)
+    items.sort(key=lambda x: x["t"] or NOW - timedelta(days=9), reverse=True)
+    if items and "nieuws" in MISSING:
+        MISSING.remove("nieuws")
+    log(f"[ok] nieuws na reservebronnen: {len(items)} koppen")
+    return items[:28]
+
+
+def stocktwits_posts(need):
+    """Als er te weinig berichten van X zijn: de meest gelikete recente berichten op Stocktwits (meningen, lage betrouwbaarheid)."""
+    cands = []
+    for sym, fr in (("GLD", "XAUUSD"), ("SPY", "US500"), ("QQQ", "US100")):
+        try:
+            j = json.loads(L.fetch(f"https://api.stocktwits.com/api/2/streams/symbol/{sym}.json", tries=1))
+        except Exception as e:
+            log(f"[!] stocktwits-berichten {sym}: {str(e)[:100]}")
+            continue
+        for m in j.get("messages") or []:
+            body = re.sub(r"\s+", " ", str(m.get("body") or "")).strip()
+            u = m.get("user") or {}
+            try:
+                t = datetime.fromisoformat(str(m.get("created_at")).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if len(body) < 50 or t < NOW - timedelta(hours=30) or "http" in body.lower():
+                continue
+            likes = ((m.get("likes") or {}).get("total")) or 0
+            score = likes * 3 + min(u.get("followers") or 0, 50000) / 5000
+            cands.append((score, {"t": iso(t), "day": False, "who": str(u.get("name") or u.get("username") or "Stocktwits")[:40],
+                                  "handle": "@" + str(u.get("username") or "")[:28], "net": "Stocktwits", "kind": "mening", "trust": 1,
+                                  "reach": f"{likes} likes" if likes else "", "url": f"https://stocktwits.com/{u.get('username')}/message/{m.get('id')}",
+                                  "text": f"[{sym}] {body[:280]}"}))
+    cands.sort(key=lambda x: -x[0])
+    out, seen = [], set()
+    for _, p in cands:
+        if p["handle"] in seen:
+            continue
+        seen.add(p["handle"])
+        out.append(p)
+        if len(out) >= need:
+            break
+    return out
 
 
 # ---------------------------------------------------------------- agenda
@@ -693,6 +771,9 @@ def claude_research(user, max_uses):
                 continue
             raise
         u = r.get("usage") or {}
+        qs = [str((b.get("input") or {}).get("query")) for b in r.get("content", []) if b.get("type") == "server_tool_use"]
+        if qs:
+            log("[i] zoekopdrachten: " + " | ".join(qs)[:400])
         n = ((u.get("server_tool_use") or {}).get("web_search_requests")) or 0
         tin, tout = u.get("input_tokens") or 0, u.get("output_tokens") or 0
         cost = n * 0.01 + tin * 0.10 / 1e6 + tout * 0.50 / 1e6
@@ -837,14 +918,15 @@ def main():
     prev = L.load_json(desk_path, {})
     runs = L.load_json(runs_path, [])
     STATE.update(L.load_json(STATE_PATH, {}))
-    if os.environ.get("KAIROS_CATCHUP") == "1":
-        # reserverun: alleen draaien als de geplande run van een half uur eerder niet is doorgekomen
+    slot = os.environ.get("KAIROS_SLOT", "").strip()
+    if slot:
+        # tweede start voor hetzelfde tijdslot: niets doen als de desk van dit slot er al is
         try:
-            age = (NOW - datetime.fromisoformat(str(prev.get("asof")).replace("Z", "+00:00"))).total_seconds() / 60
+            done = datetime.fromisoformat(str(prev.get("asof")).replace("Z", "+00:00")) >= datetime.fromisoformat(slot) - timedelta(minutes=20)
         except ValueError:
-            age = 9999
-        if age < 45:
-            log(f"Reserverun niet nodig: de laatste desk is {age:.0f} minuten oud.")
+            done = False
+        if done:
+            log(f"De desk van {slot[11:16]} is er al ({prev.get('runId')}); niets te doen.")
             return
 
     # ---- gegevens ophalen (tegelijk waar het kan)
@@ -868,7 +950,7 @@ def main():
             L.REAL_SRC[0] = name
             break
     cal = safe(calendar3, "agenda", [])
-    heads = safe(L.news, "nieuws", [])
+    heads = safe(news3, "nieuws", [])
     fg = L.fear_greed()
     meters = safe(stocktwits, "stocktwits", [])
     fed = safe(fed_block, "Fed")
@@ -1005,6 +1087,11 @@ def main():
         MISSING.append("Zoeken op internet lukte niet: geen posts van X en geen FedWatch-kans uit het nieuws")
     else:
         MISSING.append("Geen Claude-sleutel: geen posts van X en geen FedWatch-kans uit het nieuws")
+    if len(posts) < 3:
+        extra = safe(lambda: stocktwits_posts(3 - len(posts)), "stocktwits-berichten", [])
+        if extra:
+            log(f"[i] aangevuld met {len(extra)} berichten van Stocktwits")
+            posts = sorted(posts + extra, key=lambda x: x["t"], reverse=True)
 
     # ---- gegevenspakket voor de AI
     prev_assets = {a.get("id"): a for a in prev.get("assets", [])} if prev.get("v") == 3 else {}
