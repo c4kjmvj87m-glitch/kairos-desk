@@ -42,6 +42,7 @@ SEARCHES = int(os.environ.get("KAIROS_SEARCHES") or 4)
 STATE_PATH = os.path.join(L.DATA_DIR, "state.json")
 STATE = {}
 DATA_DIR = L.DATA_DIR
+EXTRA_SRC = []  # bronnen die alleen in sommige runs meedoen
 
 
 def r(x, dp=2):
@@ -234,6 +235,59 @@ def daily_closes(y, before_day, tzname=None):
 
 
 # ---------------------------------------------------------------- markten
+# Yahoo geeft de COMEX-minuutkaarsen ongeveer 10 minuten te laat. De spotprijs van nu valt dus nooit samen met een
+# kaars van de future. Daarom noteert wait_slot.py de spotprijs al vanaf 20 minuten voor de run; die metingen
+# vallen wel binnen de kaarsen en geven het verschil future-spot op hetzelfde moment.
+SPOT_FILE = os.path.join(os.environ.get("RUNNER_TEMP") or "/tmp", "kairos_spot.json")
+
+
+def spot_samples():
+    """De spotkoersen van wait_slot.py: [(tijd, midden van bied en laat)], hooguit een uur oud."""
+    try:
+        with open(SPOT_FILE, encoding="utf-8") as fh:
+            rows = json.load(fh)
+        return [(float(x["t"]), float(x["p"])) for x in rows if 0 <= NOW.timestamp() - float(x["t"]) < 3600]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def fut_at(bars, ts):
+    """Koers van de future op tijdstip ts: binnen de minuutkaars van die minuut, tussen open en slot."""
+    for b in reversed(bars):
+        if b["t"] % 60 == 0 and b["t"] <= ts < b["t"] + 60:
+            return b["o"] + (b["c"] - b["o"]) * (ts - b["t"]) / 60
+        if b["t"] + 60 <= ts:
+            break
+    return None
+
+
+def gold_basis(c, bars, px, at, fut_last):
+    """Verschil future - spot, zo precies mogelijk. Geeft (verschil, uitleg, meettijd of None, aantal metingen)."""
+    pairs = []
+    for ts, mid in spot_samples():
+        f = fut_at(bars, ts)
+        if f is not None:
+            pairs.append((ts, f - mid))
+    if len(pairs) >= 3:
+        vals = sorted(p[1] for p in pairs)
+        return (vals[len(vals) // 2], f"op hetzelfde moment, {len(pairs)} metingen, spreiding {vals[-1] - vals[0]:.2f}",
+                pairs[len(pairs) // 2][0], len(pairs))
+    f = fut_at(bars, at.timestamp())  # markt dicht: de laatste spotkoers valt binnen een kaars
+    if f is not None:
+        return f - px, "op hetzelfde moment", at.timestamp(), 1
+    best = None
+    for x in STATE.get("goldBasis", []):
+        try:
+            t = datetime.fromisoformat(x["t"].replace("Z", "+00:00")).timestamp()
+            if x.get("c") == c and (x.get("n") or 0) >= 3 and 0 <= at.timestamp() - t <= 16 * 3600 and (not best or t > best[0]):
+                best = (t, float(x["b"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if best:
+        return best[1], f"gemeten om {datetime.fromtimestamp(best[0], BXL):%H:%M}", None, 0
+    return fut_last - px, "laatste koersen", None, 0
+
+
 def gold_series():
     c = gold_contract()
     Y = yfetch_many({"h1": (c, "3mo", "1h"), "m15": (c, "10d", "15m"), "m5": (c, "5d", "1m"),
@@ -242,15 +296,14 @@ def gold_series():
         raise RuntimeError(f"geen uurkaarsen voor {c}")
     fut_last = Y["h1"]["meta"].get("regularMarketPrice") or Y["h1"]["bars"][-1]["c"]
     spot = safe(lambda: L.spot_quote("XAU"), "spot goud")
+    t_meas, n_meas = None, 0
     if spot:
         px, at, src = spot
-        f = last_at_or_before((Y["m5"] or {}).get("bars") or [], at.timestamp())
-        if f and abs(at.timestamp() - f["t"]) <= 10 * 60:
-            basis, how = f["c"] - px, "op hetzelfde moment"
-        else:
-            basis, how = fut_last - px, "laatste koersen"
+        basis, how, t_meas, n_meas = gold_basis(c, (Y["m5"] or {}).get("bars") or [], px, at, fut_last)
         if not -0.01 < basis / px < 0.04:
             log(f"[!] goud: verschil future-spot {basis:+.2f} is ongewoon ({how})")
+        if how == "laatste koersen":
+            NOTES.append("Goud-zones: verschil future-spot geschat, geen meting op hetzelfde moment")
         pxsrc = f"{src} spot"
         log(f"[ok] goud spot {px:.2f} via {src}; contract {c}, verschil {basis:+.2f} ({how})")
     else:
@@ -262,9 +315,10 @@ def gold_series():
     at_basis = basis_lookup(c, basis, at.timestamp())
     h1 = shift_by(Y["h1"]["bars"], at_basis)
     m15 = shift_by((Y["m15"] or {}).get("bars") or [], at_basis)
-    if spot and how == "op hetzelfde moment":
-        gl = [x for x in STATE.get("goldBasis", []) if x.get("t") != iso(at)]
-        gl.append({"t": iso(at), "c": c, "b": round(basis, 2)})
+    if t_meas is not None:
+        tm = iso(datetime.fromtimestamp(t_meas, UTC))
+        gl = [x for x in STATE.get("goldBasis", []) if x.get("t") != tm]
+        gl.append({"t": tm, "c": c, "b": round(basis, 2), "n": n_meas})
         STATE["goldBasis"] = gl[-80:]
     days = day_candles(h1)
     today = days[-1]
@@ -360,24 +414,90 @@ def dxy_series():
             "src": "Yahoo Finance (ICE)", "dp": 3, "step": 0.5}
 
 
-def treasury_curve():
-    """Nominale rente (2 en 10 jaar) per dag van het Amerikaanse ministerie van Financiën."""
-    rows = []
+TSY = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates"
+
+
+def tsy_rows(base, legacy, cols):
+    """Dagtabel van het Amerikaanse ministerie van Financiën: [(datum, waarde, ...)], oudste eerst.
+    Sinds eind november 2026 staan de bestanden op een nieuwe plek; de oude adressen blijven als reserve."""
+    out, errs = {}, []
+    want = [c.upper() for c in cols]
     for yr in (NOW.year, NOW.year - 1):
-        txt = L.fetch("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/"
-                      f"{yr}/all?type=daily_treasury_yield_curve&field_tdr_date_value={yr}&page&_format=csv", timeout=30)
-        for row in L.csv.DictReader(L.io.StringIO(txt.lstrip("﻿"))):
+        for url in (f"{TSY}/daily-treasury-rate-archives/{base}-{yr}.csv",
+                    f"{TSY}/daily-treasury-rates.csv/{yr}/all?type={legacy}&field_tdr_date_value={yr}&page&_format=csv"):
             try:
-                mo, d, y = (row.get("Date") or "").split("/")
-                rows.append((f"{int(y):04d}-{int(mo):02d}-{int(d):02d}", float(row["2 Yr"]), float(row["10 Yr"])))
-            except (ValueError, KeyError):
-                pass
-        if len(rows) >= 10:
+                txt = L.fetch(url, timeout=30, tries=2)
+            except Exception as e:
+                errs.append(str(e)[:100])
+                continue
+            n0 = len(out)
+            for row in L.csv.DictReader(L.io.StringIO(txt.lstrip("﻿"))):
+                row = {(k or "").strip().upper(): (v or "").strip() for k, v in row.items()}
+                try:
+                    mo, d, y = row.get("DATE", "").split("/")
+                    out[f"{int(y):04d}-{int(mo):02d}-{int(d):02d}"] = tuple(float(row[c]) for c in want)
+                except (ValueError, KeyError):
+                    pass
+            if len(out) > n0:
+                break
+        if len(out) >= 10:
             break
-    rows.sort()
+    rows = sorted((k,) + v for k, v in out.items())
     if len(rows) < 2:
-        raise RuntimeError("te weinig rentedata")
+        raise RuntimeError("geen rentedata van de Treasury: " + " | ".join(errs[:2]))
     return rows
+
+
+def treasury_curve():
+    """Nominale rente (2 en 10 jaar) per dag."""
+    return tsy_rows("par-yield-curve-rates", "daily_treasury_yield_curve", ("2 Yr", "10 Yr"))
+
+
+def treasury_real10():
+    """Reële 10-jaarsrente (TIPS) per dag."""
+    return tsy_rows("par-real-yield-curve-rates", "daily_treasury_real_yield_curve", ("10 YR",))[-30:]
+
+
+CNBC_QUOTE = ("https://quote.cnbc.com/quote-html-webservice/quote.htm?symbols={}&requestMethod=quick&noform=1"
+              "&realtime=1&client=flexQuote&output=json")
+
+
+def cnbc_quotes(symbols):
+    """Live rente van CNBC (Tradeweb): laatste stand en het slot van de vorige dag."""
+    j = L.api_json(CNBC_QUOTE.format(urllib.parse.quote("|".join(symbols))), headers={"User-Agent": L.UA}, timeout=20, tries=2)
+    out = {}
+    for q in ((j or {}).get("QuickQuoteResult") or {}).get("QuickQuote") or []:
+        try:
+            last, prev = float(q["last"]), float(q["previous_day_closing"])
+            stamp = re.sub(r"\.\d+", "", str(q["last_time"]))
+            stamp = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", stamp)
+            at = datetime.fromisoformat(stamp).astimezone(UTC)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 < last < 30 and 0 < prev < 30:
+            out[q.get("symbol")] = {"px": last, "prev": prev, "at": at, "d": at.astimezone(NY).date().isoformat()}
+    if not out:
+        raise RuntimeError("geen koersen in het antwoord")
+    return out
+
+
+def cnbc_daily(symbol, days=50):
+    """Slotstanden per dag van CNBC, oudste eerst."""
+    end = datetime.now(NY)
+    start = end - timedelta(days=days)
+    j = L.api_json(f"https://ts-api.cnbc.com/harmony/app/bars/{urllib.parse.quote(symbol)}/1D/{start:%Y%m%d}000000/"
+                   f"{end:%Y%m%d}235959/adjusted/EST5EDT.json", headers={"User-Agent": L.UA}, timeout=20, tries=2)
+    rows = {}
+    for b in ((j or {}).get("barData") or {}).get("priceBars") or []:
+        try:
+            d = str(b["tradeTime"])[:8]
+            rows[f"{d[:4]}-{d[4:6]}-{d[6:8]}"] = float(b["close"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    out = sorted(rows.items())
+    if len(out) < 6:
+        raise RuntimeError(f"te weinig dagen ({len(out)})")
+    return out[-30:]
 
 
 # ---------------------------------------------------------------- nieuws met reservebronnen
@@ -943,12 +1063,27 @@ def main():
         log("[!] te weinig koersen; de vorige desk blijft staan")
         sys.exit(1)
     curve = safe(treasury_curve, "rentecurve")
+    live = safe(lambda: cnbc_quotes(["US2Y", "US10Y", "US10YTIP"]), "rente live (CNBC)", {}) or {}
+    if live:
+        log("[ok] rente live (CNBC): " + ", ".join(f"{k} {v['px']:.3f}" for k, v in live.items()))
+        EXTRA_SRC.append({"n": "CNBC (rente live)", "u": "https://www.cnbc.com/bonds/"})
     real = None
-    for name, getter in (("US Treasury", L.treasury_real10), ("FRED DFII10", lambda: L.fred("DFII10"))):
+    for name, getter in (("US Treasury", treasury_real10), ("CNBC", lambda: cnbc_daily("US10YTIP")),
+                         ("FRED DFII10", lambda: L.fred("DFII10"))):
         real = safe(getter, f"reële rente via {name}")
         if real and len(real) >= 6:
             L.REAL_SRC[0] = name
             break
+        real = None
+    if real and live.get("US10YTIP") and live["US10YTIP"]["d"] > real[-1][0]:
+        real = real + [(live["US10YTIP"]["d"], live["US10YTIP"]["px"])]  # de stand van vandaag, nog voor het officiële slot
+        L.REAL_SRC[0] += " en CNBC (live)"
+    if real:
+        log(f"[ok] reële rente {real[-1][1]:.2f}% ({real[-1][0]}, {L.REAL_SRC[0]})")
+        if L.REAL_SRC[0].startswith("CNBC") and not EXTRA_SRC:
+            EXTRA_SRC.append({"n": "CNBC (rente)", "u": "https://www.cnbc.com/bonds/"})
+    else:
+        MISSING.append("Reële rente (TIPS): geen bron werkte, de gewone 10-jaarsrente is gebruikt")
     cal = safe(calendar3, "agenda", [])
     heads = safe(news3, "nieuws", [])
     fg = L.fear_greed()
@@ -959,12 +1094,26 @@ def main():
 
     # ---- context-koersen
     y10 = ctxq.get("US10Y")
+    if y10:
+        y10 = {**y10, "src": "Yahoo Finance (CBOE)"}
+    l10 = live.get("US10Y")
+    if l10:  # live stand van CNBC (Yahoo ververst de 10-jaarsrente alleen tot 15:00 New York)
+        hist = [b for b in (y10 or {}).get("all") or [] if b["d"] < l10["d"]]
+        if len(hist) < 5 and curve:
+            hist = [{"d": d, "c": v10, "h": v10, "l": v10} for d, _, v10 in curve if d < l10["d"]]
+        y10 = {"px": l10["px"], "prev": l10["prev"], "chgPct": pct(l10["px"], l10["prev"]), "bars": hist, "src": "CNBC (Tradeweb)"}
+    l2 = live.get("US2Y")
     context_raw = []
     for cid, nm in (("US10Y", "US 10j rente"), ("US02Y", "US 2j rente"), ("VIX", "Volatiliteit"), ("WTI", "Olie (WTI)"),
                     ("BRENT", "Olie (Brent)"), ("XAGUSD", "Zilver"), ("COPPER", "Koper"), ("US30", "Dow Jones"), ("BTCUSD", "Bitcoin")):
         q = None
-        if cid == "US02Y" and curve:
-            q = {"px": curve[-1][1], "prev": curve[-2][1], "chgPct": pct(curve[-1][1], curve[-2][1]), "dp": 2, "at": curve[-1][0]}
+        if cid == "US10Y":
+            q = y10
+        elif cid == "US02Y" and l2:
+            q = {"px": l2["px"], "prev": l2["prev"], "chgPct": pct(l2["px"], l2["prev"]), "dp": 3, "src": "CNBC (Tradeweb)"}
+        elif cid == "US02Y" and curve:
+            q = {"px": curve[-1][1], "prev": curve[-2][1], "chgPct": pct(curve[-1][1], curve[-2][1]), "dp": 2, "at": curve[-1][0],
+                 "src": "US Treasury"}
         elif cid == "US30" and us30:
             q = {"px": us30["px"], "chgPct": pct(us30["px"], us30["prev"]), "dp": 2}
         elif cid == "XAGUSD":
@@ -972,6 +1121,11 @@ def main():
             sp = safe(lambda: L.spot_quote("XAG"), "spot zilver")
             if q and sp:
                 q = {**q, "px": sp[0]}
+                # spotzilver zoals bij goud: verandering sinds het slot van 17:00 New York (CFD-dag), niet sinds de settlement
+                h = safe(lambda: ychart(q["contract"], "5d", "1h"), "zilver uurkaarsen")
+                days = day_candles(h["bars"]) if h and h["bars"] else []
+                if len(days) >= 2:
+                    q["chgPct"] = pct(h["meta"].get("regularMarketPrice") or h["bars"][-1]["c"], days[-2]["c"])
         else:
             q = ctxq.get(cid)
         if q and q.get("px") is not None:
@@ -986,8 +1140,12 @@ def main():
     # ---- factormodel (code-deel)
     vix, wti = ctxq.get("VIX"), ctxq.get("WTI")
     y10s = None
-    if y10:
-        y10s = {"px": y10["px"], "prev": y10["prev"], "bars": y10["bars"], "src": "Yahoo Finance"}
+    if y10 and y10.get("bars"):
+        y10s = {"px": y10["px"], "prev": y10["prev"], "bars": y10["bars"], "src": y10.get("src") or "Yahoo Finance"}
+    if not y10:
+        MISSING.append("10-jaarsrente: geen bron werkte")
+    if not l2 and not curve:
+        MISSING.append("2-jaarsrente: geen bron werkte")
     code_f = {a: {} for a in PRIMARY}
     for aid in PRIMARY:
         s = S[aid]
@@ -1314,25 +1472,79 @@ def main():
     log(f"Klaar. AI: {ENGINE['ai']}. Kosten zoeken ongeveer ${COST[0]:.4f}. Desk {size} tekens. Ontbrak: {', '.join(MISSING) or 'niets'}.")
 
 
+# Grondstoffen als losse contracten: de doorlopende Yahoo-reeksen (BZ=F, HG=F, SI=F) springen bij het wisselen
+# van contract naar een andere maand, en dan klopt de dagverandering niet (zo stond Brent op -3,9% terwijl het +4,6% was).
+CTX_FUT = {"WTI": ("CL", "NYM"), "BRENT": ("BZ", "NYM"), "XAGUSD": ("SI", "CMX"), "COPPER": ("HG", "CMX")}
+
+
+def trade_day(ts):
+    """Handelsdag van een future: van 17:00 tot 17:00 New York; het weekend hoort bij vrijdag of maandag."""
+    d = ny_day(ts)
+    if d.weekday() == 5:
+        d -= timedelta(days=1)
+    elif d.weekday() == 6:
+        d += timedelta(days=1)
+    return d
+
+
+def fut_candidates(root, exch, n=5, now=NOW):
+    t = now.astimezone(NY)
+    return [f"{root}{MCODE[(t.month - 1 + i) % 12]}{(t.year + (t.month - 1 + i) // 12) % 100:02d}.{exch}" for i in range(n)]
+
+
+def quote_from(y, futures=False):
+    """Koers, slot van de vorige handelsdag en de dagkaarsen ervoor, allemaal uit dezelfde reeks."""
+    m = y["meta"]
+    px = m.get("regularMarketPrice") or y["bars"][-1]["c"]
+    t = m.get("regularMarketTime") or y["bars"][-1]["t"]
+    tz = ZoneInfo(m.get("exchangeTimezoneName") or "America/New_York")
+    dn = (trade_day(t) if futures else datetime.fromtimestamp(t, tz).date()).isoformat()
+    allb = [{"d": datetime.fromtimestamp(b["t"], tz).date().isoformat(), "c": b["c"], "h": b["h"], "l": b["l"], "v": b["v"]}
+            for b in y["bars"]]
+    prior = [b for b in allb if b["d"] < dn]
+    prev = prior[-1]["c"] if prior else None
+    return {"px": px, "prev": prev, "chgPct": pct(px, prev), "bars": prior, "all": allb, "t": t}
+
+
+def ctx_future(key):
+    """Het voorste contract met echt volume (minstens een kwart van het drukste), met de verandering van datzelfde contract."""
+    root, exch = CTX_FUT[key]
+    ok = []
+    for c in fut_candidates(root, exch):
+        try:
+            y = ychart(c, "1mo", "1d", False)
+        except Exception:
+            continue
+        if not y["bars"]:
+            continue
+        tz = ZoneInfo(y["meta"].get("exchangeTimezoneName") or "America/New_York")
+        ok.append((c, y, datetime.fromtimestamp(y["bars"][-1]["t"], tz).date(), sum(b["v"] for b in y["bars"][-2:])))
+    if not ok:
+        raise RuntimeError("geen contract met koersen")
+    last_day = max(x[2] for x in ok)
+    ok = [x for x in ok if x[2] == last_day]  # een afgelopen contract heeft geen kaars voor de laatste handelsdag
+    top = max(x[3] for x in ok)
+    c, y, _, vol = next(x for x in ok if x[3] >= 0.25 * top)
+    q = quote_from(y, futures=True)
+    q["contract"] = c
+    return q
+
+
 def yfetch_ctx():
-    reqs = {"US10Y": ("^TNX", "1mo", "1d", False), "VIX": ("^VIX", "1mo", "1d", False), "WTI": ("CL=F", "1mo", "1d", False),
-            "BRENT": ("BZ=F", "1mo", "1d", False), "XAGUSD": ("SI=F", "1mo", "1d", False), "COPPER": ("HG=F", "1mo", "1d", False),
+    reqs = {"US10Y": ("^TNX", "1mo", "1d", False), "VIX": ("^VIX", "1mo", "1d", False),
             "BTCUSD": ("BTC-USD", "1mo", "1d", False), "EURUSD": ("EURUSD=X", "1mo", "1d", False), "GBPUSD": ("GBPUSD=X", "1mo", "1d", False),
             "USDJPY": ("USDJPY=X", "1mo", "1d", False), "AUDUSD": ("AUDUSD=X", "1mo", "1d", False), "USDCAD": ("USDCAD=X", "1mo", "1d", False),
             "USDCHF": ("USDCHF=X", "1mo", "1d", False)}
     Y = yfetch_many(reqs)
-    out = {}
-    for k, y in Y.items():
-        if not y or not y["bars"]:
-            continue
-        m = y["meta"]
-        px = m.get("regularMarketPrice") or y["bars"][-1]["c"]
-        t = m.get("regularMarketTime") or y["bars"][-1]["t"]
-        tz = ZoneInfo(m.get("exchangeTimezoneName") or "America/New_York")
-        dn = datetime.fromtimestamp(t, tz).date()
-        prior = [b for b in y["bars"] if datetime.fromtimestamp(b["t"], tz).date() < dn]
-        prev = prior[-1]["c"] if prior else None
-        out[k] = {"px": px, "prev": prev, "chgPct": pct(px, prev), "bars": [{"c": b["c"], "h": b["h"], "l": b["l"]} for b in prior]}
+    out = {k: quote_from(y) for k, y in Y.items() if y and y["bars"]}
+    with ThreadPoolExecutor(2) as ex:
+        futs = {k: ex.submit(ctx_future, k) for k in CTX_FUT}
+        for k, f in futs.items():
+            try:
+                q = out[k] = f.result()
+                log(f"[ok] {k}: contract {q['contract']} {q['px']} ({sgn(q['chgPct'], 2, '%') if q['chgPct'] is not None else '?'})")
+            except Exception as e:
+                log(f"[!] {k}: {str(e)[:160]}")
     return out
 
 
@@ -1490,7 +1702,8 @@ def assemble(run_id, session, S, assets, dxy, dxy_levels, context_raw, fx, cal, 
                     {"n": "ForexFactory (agenda)", "u": "https://www.forexfactory.com/calendar"},
                     {"n": "Federal Reserve (vergaderdata)", "u": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"},
                     {"n": "NY Fed (rente)", "u": "https://www.newyorkfed.org/markets/reference-rates/effr"},
-                    {"n": "US Treasury (rente)", "u": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates"},
+                    {"n": "US Treasury (rente)", "u": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates"}]
+                   + EXTRA_SRC + [
                     {"n": "CNN Fear & Greed", "u": "https://edition.cnn.com/markets/fear-and-greed"},
                     {"n": "Stocktwits", "u": "https://stocktwits.com"},
                     {"n": "Google News", "u": "https://news.google.com"}],

@@ -4,15 +4,17 @@ Je KAIROS-desk, los van het Claude-abonnement. De pagina is een exacte kopie van
 
 - **App:** https://c4kjmvj87m-glitch.github.io/kairos-desk/ (zet hem op het beginscherm van je telefoon)
 - **Verversen:** de workflow *KAIROS desk-run* draait op werkdagen om 07:15, 13:15 en 22:15 (Brusselse tijd), net als in Claude. Het scherm ververst vanzelf.
+  GitHub start geplande runs vaak 1 tot 2 uur te laat. Daarom start de workflow ruim op voorhand (04:07, 10:07 en 19:07, met een reserve anderhalf uur later) en wacht `engine/wait_slot.py` tot het juiste moment.
 
 ## Hoe het werkt
 
 | Onderdeel | Bron |
 |---|---|
-| Goud | spotprijs van Swissquote; kaarsen van het actiefste COMEX-contract, omgerekend naar spot met het verschil van dat moment |
+| Goud | spotprijs van Swissquote; kaarsen van het actiefste COMEX-contract, omgerekend naar spot. Het verschil future-spot wordt gemeten met spotprijzen van de 20 minuten voor de run (Yahoo geeft de future 10 minuten te laat) |
 | S&P 500 en Nasdaq 100 | de index (Yahoo); buiten de beurstijden de future, omgerekend zoals een CFD |
 | Zones en plannen | berekend uit de M15- en H1-kaarsen: basis met een sterke departure, alleen verse zones |
-| Dollar, rente, olie, zilver, valuta | Yahoo Finance en het Amerikaanse ministerie van Financiën |
+| Dollar, olie, zilver, koper, valuta | Yahoo Finance; olie, zilver en koper als los contract (het voorste met echt volume), zodat de dagverandering ook klopt als het contract wisselt |
+| Rente (2 en 10 jaar, reëel) | live van CNBC (Tradeweb), slotstanden van het Amerikaanse ministerie van Financiën (nieuwe adressen sinds eind november 2026) |
 | Fed-kans | berekend uit de fed-funds-futures, rente van de NY Fed, vergaderdata van de Fed |
 | Agenda | ForexFactory |
 | Nieuws en stemming | Google News, CNN Fear & Greed, Stocktwits |
