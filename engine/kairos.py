@@ -1181,12 +1181,18 @@ def main():
     released = [x for x in cal if x["cty"] == "US" and x["imp"] >= 2 and x["t"] <= iso(NOW)]
     research = None
     if os.environ.get("ANTHROPIC_API_KEY"):
+        y_day = NOW - timedelta(days=1)
+        # Vroeg op de Amerikaanse dag (de runs van 07:15 en 13:15) zijn de meeste verse posts van gisteren.
+        when = (f"It is still early in the US day, so most recent posts are from yesterday: use yesterday's date "
+                f"({y_day:%B} {y_day.day} {y_day.year}) in at least two searches and today's date in the others. "
+                if NOW.astimezone(NY).hour < 10 else "Use today's date in the searches. ")
         ask = [f"Today is {NOW:%A %d %B %Y}, {NOW:%H:%M} UTC.",
                "1. Find 3 to 8 posts on X (Twitter) or Truth Social from the last 48 hours (72 hours in the weekend) that matter for gold, "
                "the Fed or the US stock market. Accounts that matter: The Kobeissi Letter, Nick Timiraos (WSJ Fed reporter), Walter Bloomberg "
                "(@DeItaone), First Squawk, FinancialJuice, Peter Schiff, World Gold Council, Mohamed El-Erian, Fed officials, and the US "
-               "president on Truth Social. Search with the account or topic, the word X or tweet, and today's date in words "
-               "(for example: Kobeissi Letter X post gold November 23 2026; site:x.com DeItaone Fed). Use each search for a different group: "
+               "president on Truth Social. Search with the account or topic, the word X or tweet, and a date in words "
+               "(for example: Kobeissi Letter X post gold November 23 2026; site:x.com DeItaone Fed). " + when +
+               "Use each search for a different group: "
                "(a) Walter Bloomberg, First Squawk or FinancialJuice headlines; (b) gold: Kobeissi, Peter Schiff, World Gold Council; "
                "(c) the Fed: Nick Timiraos or Fed officials; (d) the US president on Truth Social about markets. Keep only the post itself "
                "(x.com, twitter.com or truthsocial.com) or a news page that quotes the post with its date. Keep only posts whose date you "
