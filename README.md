@@ -21,7 +21,7 @@ Je KAIROS-desk, los van het Claude-abonnement. De pagina is een exacte kopie van
 | Berichten op X | Claude zoekt ze op internet (4 zoekopdrachten per run) |
 | Teksten, plannen, les en quiz | Claude Haiku 5.5, in hetzelfde eenvoudige Nederlands als in Claude |
 
-**Kosten:** ongeveer € 3,50 per maand aan Claude-tegoed (ongeveer 5 cent per run). Zonder zoeken op X zet je de variabele `KAIROS_SEARCHES` op `0` (Settings → Secrets and variables → Actions → Variables). Dan kost het ongeveer € 1 per maand.
+**Kosten:** ongeveer € 4 per maand aan Claude-tegoed (ongeveer 6 cent per run, 3 runs per werkdag; gemeten op 5 december 2026: $ 0,063 per run). Zonder zoeken op X zet je de variabele `KAIROS_SEARCHES` op `0` (Settings → Secrets and variables → Actions → Variables). Dan kost het ongeveer € 1 per maand.
 
 ## Sleutels (Settings → Secrets and variables → Actions)
 
