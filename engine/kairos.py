@@ -655,39 +655,72 @@ def fed_block():
             dd = re.findall(r"\d+", days)
             if dd:
                 meets.append(date(y, mi, int(dd[-1])))
-    today = datetime.now(NY).date()
-    nxt = [d for d in sorted(meets) if d >= today]
+    # Het besluit komt om 14:00 in New York. Daarna is die vergadering voorbij en gaat het om de volgende.
+    now_ny = NOW.astimezone(NY)
+    today = now_ny.date()
+    allm = sorted(meets)
+
+    def done(d):
+        return d < today or (d == today and now_ny.hour >= 14)
+
+    past = [d for d in allm if done(d)]
+    nxt = [d for d in allm if not done(d)]
     if not nxt:
         raise RuntimeError("geen volgende Fed-vergadering gevonden")
     meet = nxt[0]
     e = json.loads(L.fetch("https://markets.newyorkfed.org/api/rates/unsecured/effr/last/1.json"))["refRates"][0]
     effr, lo, hi = float(e["percentRate"]), float(e["targetRateFrom"]), float(e["targetRateTo"])
+    try:
+        eff_date = date.fromisoformat(str(e.get("effectiveDate"))[:10])
+    except ValueError:
+        eff_date = None
 
     def zq(y, m):
         q = ychart(f"ZQ{MCODE[m - 1]}{y % 100:02d}.CBT", "5d", "1d", prepost=False)
         return 100 - (q["meta"].get("regularMarketPrice") or q["bars"][-1]["c"])
 
-    est = []
-    n_days = (date(meet.year + meet.month // 12, meet.month % 12 + 1, 1) - date(meet.year, meet.month, 1)).days
-    d_before = meet.day  # nieuwe rente geldt vanaf de dag na het besluit
-    if n_days - d_before >= 7:
-        avg = zq(meet.year, meet.month)
-        est.append((avg - d_before / n_days * effr) / ((n_days - d_before) / n_days))
-    ny_, nm_ = meet.year + meet.month // 12, meet.month % 12 + 1
-    later = [d for d in nxt[1:] if (d.year, d.month) == (ny_, nm_)]
-    if not later or later[0].day >= 24:
-        est.append(zq(ny_, nm_))
-    if not est:
-        raise RuntimeError("geen fed-funds-future voor deze vergadering")
-    post = sum(est) / len(est)
+    def implied(m_day, base, later_meets):
+        """Verwachte rente na de vergadering van m_day, uit de fed-funds-futures. base = de rente vóór die vergadering."""
+        est = []
+        n_days = (date(m_day.year + m_day.month // 12, m_day.month % 12 + 1, 1) - date(m_day.year, m_day.month, 1)).days
+        d_before = m_day.day  # nieuwe rente geldt vanaf de dag na het besluit
+        if n_days - d_before >= 7:
+            avg = zq(m_day.year, m_day.month)
+            est.append((avg - d_before / n_days * base) / ((n_days - d_before) / n_days))
+        ny_, nm_ = m_day.year + m_day.month // 12, m_day.month % 12 + 1
+        later = [d for d in later_meets if (d.year, d.month) == (ny_, nm_)]
+        if not later or later[0].day >= 24:
+            est.append(zq(ny_, nm_))
+        if not est:
+            raise RuntimeError("geen fed-funds-future voor deze vergadering")
+        return sum(est) / len(est)
+
+    # De NY Fed meldt de rente van gisteren pas om 15:00 onze tijd de dag erna. Net na een besluit staat daar dus nog de
+    # oude rente. Dan lezen we uit de futures wat het besluit was (stappen van 0,25) en rekenen we daarmee verder.
+    prev = None
+    if past:
+        last = past[-1]
+        stale = (eff_date <= last) if eff_date else (today - last).days <= 3
+        if stale:
+            steps = math.floor((implied(last, effr, [d for d in allm if d > last]) - effr) / 0.25 + 0.5)
+            if abs(steps) > 2:
+                raise RuntimeError(f"onverwacht besluit afgeleid voor {last}: {steps} stappen")
+            effr, lo, hi = effr + 0.25 * steps, lo + 0.25 * steps, hi + 0.25 * steps
+            prev = {"date": last.isoformat(), "move": 0.25 * steps}
+            log(f"[i] Fed: besluit van {last} afgeleid uit de futures: {0.25 * steps:+.2f} (NY Fed toont nog de oude rente)")
+    post = implied(meet, effr, nxt[1:])
     move = post - effr
     p = clamp(abs(move) / 0.25, 0, 1)
     hike = jsround(100 * p) if move > 0 else 0
     cut = jsround(100 * p) if move < 0 else 0
+    src = "berekend uit fed-funds-futures (CME, via Yahoo) en de NY Fed"
+    if prev:
+        word = "verhoging" if prev["move"] > 0 else "verlaging" if prev["move"] < 0 else "geen wijziging"
+        src += f"; besluit {prev['date'][8:].lstrip('0')} {MON[int(prev['date'][5:7]) - 1]}: {word}"
     out = {"meeting": meet.isoformat(), "hike": hike, "hold": 100 - hike - cut, "cut": cut,
-           "rate": f"{nl(lo, 2)}-{nl(hi, 2)}%", "src": "berekend uit fed-funds-futures (CME, via Yahoo) en de NY Fed",
-           "asof": day_label(NOW), "effr": effr, "post": round(post, 3)}
-    log(f"[ok] Fed {meet}: verhoging {hike}%, gelijk {out['hold']}%, verlaging {cut}% (EFFR {effr}, verwacht {post:.3f})")
+           "rate": f"{nl(lo, 2)}-{nl(hi, 2)}%", "src": src,
+           "asof": day_label(NOW), "effr": effr, "post": round(post, 3), "prev": prev}
+    log(f"[ok] Fed {meet}: verhoging {hike}%, gelijk {out['hold']}%, verlaging {cut}% (EFFR {effr:.2f}, verwacht {post:.3f})")
     return out
 
 
@@ -1283,6 +1316,10 @@ def main():
         P.append(f"- Treasury yields {curve[-1][0]}: 2-year {nl(curve[-1][1], 2)}%, 10-year {nl(curve[-1][2], 2)}% (day before: {nl(curve[-2][1], 2)}% and {nl(curve[-2][2], 2)}%)")
     if fed:
         P.append(f"- Fed: next meeting {fed['meeting']}, policy rate {fed['rate']}, market odds hike {fed['hike']}% / hold {fed['hold']}% / cut {fed['cut']}% ({fed['src']}, {fed['asof']})")
+        if fed.get("prev"):
+            pv = fed["prev"]
+            P.append(f"- Fed: the meeting of {pv['date']} is over. The policy rate moved {pv['move']:+.2f} points (worked out from the futures, "
+                     f"the official rate data lags by a day or two). The policy rate above already includes this.")
     if fg:
         P.append(f"- CNN Fear & Greed: {fg['v']} ({fg['label']}), previous {fg.get('prev')}")
     for m in meters:
