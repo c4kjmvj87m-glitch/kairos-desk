@@ -1730,11 +1730,17 @@ def assemble(run_id, session, S, assets, dxy, dxy_levels, context_raw, fx, cal, 
         summary.append(f"{a['name']}: {L.label(a['score']).lower()}, {sgn(a['chgPct'], 2, '%')} vandaag.")
     rg = j2.get("regime") or {}
     tone = rg.get("tone")
+    brief_title = cut(br.get("title"), 80) or headline[:80]
+    brief_text = cut(br.get("text"), 560) or " ".join(summary)
+    if not j2:  # de AI-teksten ontbreken: zeg dat meteen op de startpagina, in het vak "Voor jou"
+        brief_title = "AI-uitleg ontbreekt deze run"
+        brief_text = cut("De AI-uitleg ontbreekt (bijvoorbeeld door een leeg Claude-tegoed of een storing). "
+                         "Koersen, zones en scores zijn wel vers. " + " ".join(summary), 560)
     desk = {
         "v": 3, "runId": run_id, "asof": iso(NOW), "session": session, "headline": headline, "summary": summary,
-        "brief": {"title": cut(br.get("title"), 80) or headline[:80],
+        "brief": {"title": brief_title,
                   "mood": {"from": prev_mood if isinstance(prev_mood, int) else mood_to, "to": mood_to},
-                  "text": cut(br.get("text"), 560) or " ".join(summary),
+                  "text": brief_text,
                   "watch": [str(x)[:110] for x in (br.get("watch") or []) if isinstance(x, str) and x.strip()][:3] or summary[:2]},
         "regime": {"label": cut(rg.get("label"), 40) or "Gemengd", "tone": int(clamp(jsround(tone), -2, 2)) if isinstance(tone, (int, float)) else 0,
                    "text": cut(rg.get("text"), 240) or summary[0], "g": g_ok(rg.get("g"), "Geen duidelijke duw voor goud.")},

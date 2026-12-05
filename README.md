@@ -15,7 +15,7 @@ Je KAIROS-desk, los van het Claude-abonnement. De pagina is een exacte kopie van
 | Zones en plannen | berekend uit de M15- en H1-kaarsen: basis met een sterke departure, alleen verse zones |
 | Dollar, olie, zilver, koper, valuta | Yahoo Finance; olie, zilver en koper als los contract (het voorste met echt volume), zodat de dagverandering ook klopt als het contract wisselt |
 | Rente (2 en 10 jaar, reëel) | live van CNBC (Tradeweb), slotstanden van het Amerikaanse ministerie van Financiën (nieuwe adressen sinds eind november 2026) |
-| Fed-kans | berekend uit de fed-funds-futures, rente van de NY Fed, vergaderdata van de Fed |
+| Fed-kans | berekend uit de fed-funds-futures, rente van de NY Fed, vergaderdata van de Fed. Na het besluit (14:00 New York) telt meteen de volgende vergadering; de NY Fed meldt de nieuwe rente pas 1 à 2 dagen later, dus het besluit wordt tot dan uit de futures afgeleid |
 | Agenda | ForexFactory |
 | Nieuws en stemming | Google News, CNN Fear & Greed, Stocktwits |
 | Berichten op X | Claude zoekt ze op internet (4 zoekopdrachten per run) |
@@ -27,10 +27,15 @@ Je KAIROS-desk, los van het Claude-abonnement. De pagina is een exacte kopie van
 
 | Secret | Waarvoor |
 |---|---|
-| `ANTHROPIC_API_KEY` | Claude: de analyse, de teksten en het zoeken op X |
-| `GROQ_API_KEY` | gratis reserve als Claude niet werkt (alleen de korte analyse) |
+| `ANTHROPIC_API_KEY` | Claude: de analyse, de teksten en het zoeken op X. **Nodig voor de AI-uitleg.** |
+| `GROQ_API_KEY` | Optioneel: gratis reserve als Claude niet werkt (schrijft dan alle AI-teksten, maar zoekt niet op X). Staat nu niet ingesteld. |
+| `GEMINI_API_KEY` | Optioneel: tweede gratis reserve (Google Gemini). Staat nu niet ingesteld. |
+
+Variabelen (tab *Variables*, allemaal optioneel): `KAIROS_SEARCHES` (aantal zoekopdrachten op X, `0` = uit), `KAIROS_CLAUDE_MODEL`, `KAIROS_GEMINI_MODEL`, `KAIROS_GROQ_MODEL` (andere modelnaam als de standaard ooit wordt uitgezet).
 
 Zet een sleutel nooit in een chat of in een bestand.
+
+**Als het Claude-tegoed op is:** de desk blijft draaien met koersen, zones, plannen, scores, agenda en Fed-kans. Alleen de AI-uitleg ontbreekt dan; in het vak "Voor jou" op de startpagina staat dan "AI-uitleg ontbreekt deze run". Vul het tegoed aan en de volgende run is weer volledig.
 
 ## Op je toestel
 
